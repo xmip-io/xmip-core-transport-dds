@@ -232,6 +232,11 @@ impl Transport for DdsTransport {
         transport::Waiting::Waits("a read of the socket waits for a sample until the timeout")
     }
 
+    /// RTPS samples arrive as UDP datagrams.
+    fn listens_over(&self) -> transport::Carrier {
+        transport::Carrier::Udp
+    }
+
     /// No writer writing is not an error: an empty vector. Read from the
     /// socket its open bound and kept, so a sample written between
     /// two receives waits in its buffer. Acceptance is at-most-once here:
@@ -352,6 +357,11 @@ mod tests {
         let reader = DdsTransport::open("0.0.0.0:7411", Applies::Receive, &given).expect("reader");
         assert_eq!(reader.timeout, Duration::from_secs(1));
         assert_eq!(reader.buffer, BUFFER as usize);
+        assert_eq!(
+            reader.listens_over(),
+            transport::Carrier::Udp,
+            "RTPS over UDP"
+        );
         let Err(refused) = DdsTransport::open("0.0.0.0:0", Applies::Send, &[]) else {
             panic!("locator is required on a Send Location");
         };
