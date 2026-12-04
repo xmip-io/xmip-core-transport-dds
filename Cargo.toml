@@ -3,7 +3,7 @@ name = "xmip-core-transport-dds"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-dds"
+repository = "https://github.com/xmip-io/xmip-core-transport-dds"
 description = "DDS transport: RTPS over UDP — DATA submessages carry a sample whole and DATA_FRAG submessages carry it in fragments reassembled by sequence number; a Location is a participant's unicast locator; an in-process reader stands in for the domain. A xmip-core-transport technology."
 publish.workspace = true
 
