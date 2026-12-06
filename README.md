@@ -1,24 +1,35 @@
 # xmip-core-transport-dds
 
-DDS transport: RTPS over UDP — DATA submessages carry a sample whole and DATA_FRAG submessages carry it in fragments reassembled by sequence number; a Location is a participant's unicast locator; an in-process reader stands in for the domain. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+The Data Distribution Service (DDS) over its wire protocol, Real-Time Publish-Subscribe (RTPS), on the User Datagram Protocol (UDP): one sample is one Stream, a `DATA` submessage where it fits a datagram, else a run of `DATA_FRAG` submessages put back together by sequence number. A Receive Location is a reader at a unicast locator, its address the socket it binds; a Send Location is a writer sending a sample to the reader's locator its `locator` setting names, or a target's, `dds://host:7411`. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Receive Location keeps its socket, bound as its transport is opened (`Configured::listening`; on its first receive until 2026-11-16) (`transport::kept::Kept`): a datagram that arrives between two receives waits in its buffer for the next, where until 2026-09-27 each receive bound a socket of its own and a datagram sent between receives was lost.
+What is here is the RTPS message, a sample as a Common Data Representation (CDR) octet sequence, the fragmentation and the reader's reassembly. The datagram is the udp technology's, and the peer a datagram came from is read by `udp::peer_of`. The origin URI names the writer, `dds://127.0.0.1:49152/<guid>?sn=1`.
 
-A reader's socket holds `buffer` bytes of datagrams, 4 MiB by default (`transport::socket::hold`): a sample's fragments arrive back to back and best-effort RTPS repairs none, so a fragment the socket cannot hold loses the sample. Until 2026-10-06 the socket held what the operating system gave it, 64 KiB on Windows, one fragment run; a mebibyte sample lost a fragment whenever its reader was not scheduled in time, and four more quiet read windows hid it as a slow writer. Linux caps the buffer at `net.core.rmem_max`.
-
-The peer a datagram came from is read by `udp::peer_of`, where UDP writes the origin; until 2026-09-28 this technology cut it out of UDP's origin itself.
+A Receive Location's open binds its socket and keeps it (`transport::kept::Kept`). That socket holds `buffer` bytes of datagrams, 4 MiB by default (`transport::socket::hold`): a sample's fragments arrive back to back and best-effort RTPS repairs none, so a fragment the socket cannot hold loses the sample. Linux caps the buffer at `net.core.rmem_max`.
 
 ## Acknowledgement
 
-Acceptance is at-most-once here. The writer is best-effort RTPS: it sends no
-HEARTBEAT and waits for no ACKNACK, so nothing is said back to it and it is
-never told how the receive cycle ended; a crash before the Stream is durable
-loses the sample. Reliable RTPS, whose ACKNACK could carry the verdict, is not
-here. Each sample arrives whole, its fragments put back together first.
+Acceptance is at most once (`AT_MOST_ONCE`). The writer is best-effort RTPS: it sends no HEARTBEAT and waits for no ACKNACK, so nothing is said back to it and it is never told how the receive cycle ended; a crash before the Stream is durable loses the sample. Each sample arrives whole, its fragments put back together first.
+
+## Security
+
+- **The wire.** In the clear, both ways: UDP datagrams.
+- **What it presents.** Nothing. A Location naming a secret is refused as its node starts.
+- **Not spoken yet.** DDS Security, the Object Management Group's authentication, access control and cryptography plugins for RTPS (open problem 278).
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `locator`, `timeout` and `buffer`, and `SCHEMES`, `dds`. The read window and the socket's hold a Location takes unless told otherwise, `declaration::TIMEOUT` and `BUFFER`, are declared there too, and the code takes them from there; until 2026-11-26 they were the crate root's, and the meaning of `buffer` carried runs of spaces where its line breaks had been. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the udp technology among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a DDS Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `dds`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The default read window and socket hold, `declaration::TIMEOUT` and `BUFFER`, are declared there, and the code takes them from there.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `locator` | send | required | the reader's locator, host and port, written to by default |
+| `timeout` | receive | 5 s | a reader's wait for a sample or a further fragment |
+| `buffer` | receive | 4194304 | the reader's socket buffer in bytes, 64 KiB to 1 GiB |
+
+## Not built yet
+
+- Discovery: a Location names the locator.
+- Reliable RTPS, whose ACKNACK could carry the verdict.
 
 ## Verification
 
