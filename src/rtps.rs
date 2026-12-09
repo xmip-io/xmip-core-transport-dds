@@ -14,7 +14,7 @@ use std::num::NonZeroU16;
 
 use net::MAX_BODY;
 use net::ceiling;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
 /// Version 2.3 of the wire protocol.
 pub const VERSION: [u8; 2] = [2, 3];
@@ -285,12 +285,7 @@ impl<'a> Message<'a> {
 /// # Errors
 /// More bytes than the sequence's 32-bit length holds.
 pub fn serialize(bytes: &[u8]) -> Result<Vec<u8>> {
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, which the error says"
-    )]
-    let length = u32::try_from(bytes.len())
-        .map_err(|_| protocol_error("a sample over what CDR's 32-bit length holds"))?;
+    let length: u32 = fitting(bytes.len(), "a sample over what CDR's 32-bit length holds")?;
     // The encapsulation's eight bytes, the sample and at most three of
     // padding.
     let mut out = Vec::with_capacity(bytes.len().saturating_add(11));
@@ -347,12 +342,8 @@ pub fn messages(
             ],
         }]);
     }
-    let over = || protocol_error("a sample over what a DATA_FRAG's 32-bit sample size holds");
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, which the error says"
-    )]
-    let sample_size = u32::try_from(serialized.len()).map_err(|_| over())?;
+    let over = "a sample over what a DATA_FRAG's 32-bit sample size holds";
+    let sample_size = fitting(serialized.len(), over)?;
     serialized
         .chunks(PER_SUBMESSAGE)
         .enumerate()
@@ -363,14 +354,11 @@ pub fn messages(
                 .checked_mul(usize::from(FRAGMENTS_PER_SUBMESSAGE))
                 .and_then(|first| first.checked_add(1))
                 .and_then(|starting| u32::try_from(starting).ok())
-                .ok_or_else(over)?;
-            #[expect(
-                clippy::map_err_ignore,
-                reason = "a TryFromIntError says only that the number did not fit, which the \
-                          error says"
-            )]
-            let count = u16::try_from(run.len().div_ceil(usize::from(FRAGMENT_SIZE)))
-                .map_err(|_| over())?;
+                .ok_or_else(|| protocol_error(over))?;
+            let count = fitting(
+                run.len().div_ceil(usize::from(FRAGMENT_SIZE)),
+                "a run of fragments over what a DATA_FRAG's 16-bit count holds",
+            )?;
             Ok(Message {
                 guid_prefix,
                 submessages: vec![
@@ -430,12 +418,10 @@ impl Fragmented {
     /// # Errors
     /// A sample size over `net::MAX_BODY`, allocated only under it.
     fn new(sequence: i64, size: NonZeroU16, sample_size: u32) -> Result<Self> {
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a size no usize holds says no more than the message does"
-        )]
-        let length = usize::try_from(sample_size)
-            .map_err(|_| protocol_error("a sample size over what this machine addresses"))?;
+        let length: usize = fitting(
+            sample_size,
+            "a sample size over what this machine addresses",
+        )?;
         ceiling::within(length, MAX_BODY, "Xmip reads in one sample")?;
         let fragments = length.div_ceil(usize::from(size.get()));
         Ok(Self {
