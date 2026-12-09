@@ -330,7 +330,7 @@ impl Loopback for DdsTransport {
 mod tests {
     use super::*;
     use transport::payload::{edge_payloads, patterned};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn every_receive_reads_the_socket_the_first_bound() {
@@ -345,16 +345,14 @@ mod tests {
 
     #[test]
     fn dds_declares_its_settings_and_reads_through_them() {
-        assert_eq!(DdsTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [(
-            "locator".to_string(),
-            Given::Text("10.0.0.7:7411".to_string()),
-        )];
-        let writer = DdsTransport::open("0.0.0.0:0", Applies::Send, &given).expect("writer");
+        DdsTransport::SETTINGS.assert_sound();
+        let settings = [given("locator", "10.0.0.7:7411")];
+        let writer = DdsTransport::open("0.0.0.0:0", Applies::Send, &settings).expect("writer");
         assert_eq!(writer.locator, "10.0.0.7:7411");
         assert_eq!(writer.timeout, TIMEOUT);
-        let given = [("timeout".to_string(), Given::Text("1s".to_string()))];
-        let reader = DdsTransport::open("0.0.0.0:7411", Applies::Receive, &given).expect("reader");
+        let settings = [given("timeout", "1s")];
+        let reader =
+            DdsTransport::open("0.0.0.0:7411", Applies::Receive, &settings).expect("reader");
         assert_eq!(reader.timeout, Duration::from_secs(1));
         assert_eq!(reader.buffer, BUFFER as usize);
         assert_eq!(
