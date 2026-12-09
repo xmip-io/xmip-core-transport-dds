@@ -22,10 +22,11 @@
 //! Receive Location is a reader on one. Discovery is not here: the locator
 //! is given, as a Location names it.
 //!
-//! The datagram is udp's ([`udp::UdpTransport`]); the far end is
-//! in-process: [`DdsTransport::receive`] is a reader on a UDP socket, and
-//! the loopback pair is a writer and that reader on this machine. The
-//! origin URI names the writer: `dds://127.0.0.1:49152/<guid>?sn=1`.
+//! The datagram is udp's ([`udp::MAX_DATAGRAM`] long), read into one buffer
+//! for every datagram of a sample; the far end is in-process:
+//! [`DdsTransport::receive`] is a reader on a UDP socket, and the loopback
+//! pair is a writer and that reader on this machine. The origin URI names
+//! the writer: `dds://127.0.0.1:49152/<guid>?sn=1`.
 //!
 //! **Acceptance is at-most-once here** ([`AT_MOST_ONCE`]): the writer is
 //! best-effort RTPS — no HEARTBEAT, no ACKNACK — so nothing is said back to
@@ -71,8 +72,6 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{Acknowledgement, Arrived, Configured, Directions, Taken, Transport};
 #[cfg(feature = "default")]
 use transport::{ArrivalIdentity, kept::Kept, sender::Sender, socket};
-#[cfg(feature = "default")]
-use udp::UdpTransport;
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -135,17 +134,13 @@ impl DdsTransport {
         self
     }
 
-    fn datagrams(&self) -> UdpTransport {
-        UdpTransport::new(self.bind.clone()).timing_out_after(self.timeout)
-    }
-
     /// Bind the reader's socket, holding the bytes a sample's fragments
     /// take, and report the locator actually assigned.
     ///
     /// # Errors
     /// Where the address is taken, malformed, or not permitted.
     pub fn bind(&self) -> Result<(UdpSocket, String)> {
-        let (socket, locator) = self.datagrams().bind()?;
+        let (socket, locator) = socket::bind_udp(&self.bind, Some(self.timeout))?;
         socket::hold(&socket, self.buffer)?;
         Ok((socket, locator))
     }
@@ -181,21 +176,23 @@ impl DdsTransport {
     /// # Errors
     /// Where a datagram could not be read, a message does not read, or the
     /// fragments stopped coming.
-    pub fn read_one(&self, socket: &UdpSocket) -> Result<Option<Arrived>> {
-        let datagrams = self.datagrams();
+    pub fn read_one(socket: &UdpSocket) -> Result<Option<Arrived>> {
+        // One buffer for every datagram of the sample, on the heap: 64 KiB
+        // is over what a stack array is let take.
+        let mut buffer = vec![0u8; udp::MAX_DATAGRAM];
         let mut reassembly = Reassembly::default();
         let mut first = true;
         loop {
             // A window gone quiet part way through a sample is a fragment
             // lost, never one late: the writer sends them back to back and
             // repairs nothing, and the socket holds them all (`bind`).
-            let datagram = match datagrams.receive_one(socket).and_then(Arrived::taken) {
-                Ok(datagram) => datagram,
+            let (datagram, peer) = match socket::receive_datagram(socket, &mut buffer) {
+                Ok(received) => received,
                 Err(error) if error.retryable && first => return Ok(None),
                 Err(error) => return Err(error.at("the fragments stopped coming")),
             };
             first = false;
-            let message = Message::decode(&datagram.bytes)?;
+            let message = Message::decode(datagram)?;
             for submessage in message.submessages {
                 // A timestamp completes nothing.
                 let (writer_id, sequence) = match submessage {
@@ -212,7 +209,6 @@ impl DdsTransport {
                     Submessage::InfoTimestamp { .. } => continue,
                 };
                 if let Some(serialized) = reassembly.take(submessage)? {
-                    let peer = udp::peer_of(&datagram.origin_uri);
                     let origin = format!(
                         "dds://{peer}/{}{}?sn={sequence}",
                         hex::encode(&message.guid_prefix),
@@ -223,7 +219,7 @@ impl DdsTransport {
                     let sample = rtps::deserialize(&serialized)?.to_vec();
                     return Ok(Some(
                         Arrived::whole(origin, sample, Acknowledgement::at_most_once(AT_MOST_ONCE))
-                            .observing_all(datagram.observed),
+                            .observing_peer(peer),
                     ));
                 }
             }
@@ -260,7 +256,7 @@ impl Transport for DdsTransport {
     /// the writer is best-effort ([`AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let socket = self.receiving.listener()?;
-        Ok(self.read_one(socket)?.into_iter().collect())
+        Ok(Self::read_one(socket)?.into_iter().collect())
     }
 
     fn sending(&self) -> transport::Sending {
@@ -320,7 +316,7 @@ impl DdsTransport {
 impl Reading for DdsTransport {
     /// A reader bound at its locator, waiting for its one sample.
     fn take_one(self, socket: &UdpSocket) -> Result<Taken> {
-        self.read_one(socket)?
+        Self::read_one(socket)?
             .ok_or_else(|| protocol_error("no sample arrived"))?
             .taken()
     }
@@ -348,6 +344,7 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use transport::payload::{edge_payloads, patterned};
+    use udp::UdpTransport;
     use xcore::settings::{Applies, Given};
 
     #[test]
@@ -451,10 +448,14 @@ mod tests {
                 .send(&target, b"one")
                 .and_then(|()| writer.send(&target, b"two"))
         });
-        let first = reader.read_one(&socket).expect("reading").expect("one");
+        let first = DdsTransport::read_one(&socket)
+            .expect("reading")
+            .expect("one");
         assert!(!first.defers(), "a best-effort sample is at-most-once");
         let first = first.taken().expect("taken");
-        let second = reader.read_one(&socket).expect("reading").expect("two");
+        let second = DdsTransport::read_one(&socket)
+            .expect("reading")
+            .expect("two");
         let second = second.taken().expect("taken");
         writing.join().expect("thread").expect("writing");
         assert_eq!(first.bytes, b"one");
@@ -481,6 +482,6 @@ mod tests {
         UdpTransport::new("127.0.0.1:0")
             .send(&locator, b"not rtps at all")
             .expect("sending");
-        assert_matches!(reader.read_one(&socket), Err(_));
+        assert_matches!(DdsTransport::read_one(&socket), Err(_));
     }
 }
