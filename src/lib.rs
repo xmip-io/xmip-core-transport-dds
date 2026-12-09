@@ -74,7 +74,7 @@ pub const AT_MOST_ONCE: &str = "the writer here is best-effort RTPS: it sends no
 
 /// A writer at one locator, or a reader on one.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DdsTransport {
     bind: String,
     locator: String,
@@ -141,18 +141,19 @@ impl DdsTransport {
     /// Write `bytes` as one sample to the reader at `locator`.
     ///
     /// # Errors
-    /// Where a datagram could not be sent.
+    /// Where a sample is over what RTPS frames, or a datagram could not be
+    /// sent.
     pub fn write(&self, locator: &str, bytes: &[u8]) -> Result<()> {
         let sequence = self.next_sequence();
-        let serialized = rtps::serialize(bytes);
+        let serialized = rtps::serialize(bytes)?;
         let datagrams = self.datagrams();
         for message in rtps::messages(
             self.guid_prefix,
             rtps::WRITER_WITH_KEY,
             sequence,
             &serialized,
-        ) {
-            datagrams.send(locator, &message.encode())?;
+        )? {
+            datagrams.send(locator, &message.encode()?)?;
         }
         Ok(())
     }
@@ -179,26 +180,27 @@ impl DdsTransport {
             };
             first = false;
             let message = Message::decode(&datagram.bytes)?;
-            for submessage in &message.submessages {
+            for submessage in message.submessages {
+                // A timestamp completes nothing.
+                let (writer_id, sequence) = match &submessage {
+                    Submessage::Data {
+                        writer_id,
+                        sequence,
+                        ..
+                    }
+                    | Submessage::DataFrag {
+                        writer_id,
+                        sequence,
+                        ..
+                    } => (*writer_id, *sequence),
+                    Submessage::InfoTimestamp { .. } => continue,
+                };
                 if let Some(serialized) = reassembly.take(submessage)? {
-                    let (writer_id, sequence) = match submessage {
-                        Submessage::Data {
-                            writer_id,
-                            sequence,
-                            ..
-                        }
-                        | Submessage::DataFrag {
-                            writer_id,
-                            sequence,
-                            ..
-                        } => (writer_id, sequence),
-                        Submessage::InfoTimestamp { .. } => continue,
-                    };
                     let peer = udp::peer_of(&datagram.origin_uri);
                     let origin = format!(
                         "dds://{peer}/{}{}?sn={sequence}",
                         hex::encode(&message.guid_prefix),
-                        hex::encode(writer_id)
+                        hex::encode(&writer_id)
                     );
                     return Ok(Some(
                         Arrived::whole(
@@ -206,7 +208,7 @@ impl DdsTransport {
                             rtps::deserialize(&serialized)?,
                             Acknowledgement::at_most_once(AT_MOST_ONCE),
                         )
-                        .observing_all(datagram.observed.clone()),
+                        .observing_all(datagram.observed),
                     ));
                 }
             }

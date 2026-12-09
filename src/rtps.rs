@@ -68,13 +68,12 @@ pub struct Message {
     pub submessages: Vec<Submessage>,
 }
 
+/// A sequence number as RTPS writes it: its high half, then its low, each
+/// little-endian.
 fn sequence_bytes(sequence: i64) -> [u8; 8] {
-    let high = i32::try_from(sequence >> 32).unwrap_or(i32::MAX);
-    let low = u32::try_from(sequence & 0xffff_ffff).unwrap_or(u32::MAX);
-    let mut out = [0u8; 8];
-    out[..4].copy_from_slice(&high.to_le_bytes());
-    out[4..].copy_from_slice(&low.to_le_bytes());
-    out
+    let mut bytes = sequence.to_le_bytes();
+    bytes.rotate_left(4);
+    bytes
 }
 
 fn sequence_of(bytes: &[u8]) -> i64 {
@@ -84,7 +83,11 @@ fn sequence_of(bytes: &[u8]) -> i64 {
 }
 
 impl Submessage {
-    fn encode(&self, out: &mut Vec<u8>) {
+    /// Append the submessage to `out`.
+    ///
+    /// # Errors
+    /// A body over what the submessage's 16-bit length holds.
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         let (id, flags, body): (u8, u8, Vec<u8>) = match self {
             Self::InfoTimestamp { seconds, fraction } => {
                 let mut body = seconds.to_le_bytes().to_vec();
@@ -124,10 +127,13 @@ impl Submessage {
                 (DATA_FRAG, FLAG_ENDIAN, body)
             }
         };
+        let length = u16::try_from(body.len())
+            .map_err(|_| protocol_error("a submessage over what its 16-bit length holds"))?;
         out.push(id);
         out.push(flags);
-        out.extend_from_slice(&u16::try_from(body.len()).unwrap_or(u16::MAX).to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
         out.extend(body);
+        Ok(())
     }
 
     fn decode(id: u8, flags: u8, body: &[u8]) -> Result<Option<Self>> {
@@ -177,16 +183,18 @@ impl Submessage {
 
 impl Message {
     /// The message as the datagram carries it.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// A submessage over what its 16-bit length holds.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = b"RTPS".to_vec();
         out.extend_from_slice(&VERSION);
         out.extend_from_slice(&VENDOR_UNKNOWN);
         out.extend_from_slice(&self.guid_prefix);
         for submessage in &self.submessages {
-            submessage.encode(&mut out);
+            submessage.encode(&mut out)?;
         }
-        out
+        Ok(out)
     }
 
     /// The message `bytes` carry, submessages this crate does not read
@@ -228,13 +236,17 @@ impl Message {
 
 /// `bytes` as a CDR octet sequence behind the encapsulation header, padded
 /// to four.
-#[must_use]
-pub fn serialize(bytes: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+/// More bytes than the sequence's 32-bit length holds.
+pub fn serialize(bytes: &[u8]) -> Result<Vec<u8>> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| protocol_error("a sample over what CDR's 32-bit length holds"))?;
     let mut out = CDR_LE.to_vec();
-    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(bytes);
     out.resize(out.len().next_multiple_of(4), 0);
-    out
+    Ok(out)
 }
 
 /// The octet sequence a serialized payload carries.
@@ -249,26 +261,30 @@ pub fn deserialize(serialized: &[u8]) -> Result<Vec<u8>> {
         return Err(protocol_error("an encapsulation this crate does not read"));
     }
     let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-    rest.get(..usize::try_from(length).unwrap_or(usize::MAX))
+    usize::try_from(length)
+        .ok()
+        .and_then(|length| rest.get(..length))
         .map(<[u8]>::to_vec)
         .ok_or_else(|| protocol_error("a length past the payload"))
 }
 
 /// The messages that carry `serialized` as sample `sequence` from
 /// `writer_id`: one `DATA` where it fits a datagram, else `DATA_FRAG`s.
-#[must_use]
+///
+/// # Errors
+/// A sample over what a `DATA_FRAG`'s 32-bit sample size holds.
 pub fn messages(
     guid_prefix: [u8; 12],
     writer_id: [u8; 4],
     sequence: i64,
     serialized: &[u8],
-) -> Vec<Message> {
+) -> Result<Vec<Message>> {
     let stamp = Submessage::InfoTimestamp {
         seconds: 0,
         fraction: 0,
     };
     if serialized.len() <= MAX_DATA_PAYLOAD {
-        return vec![Message {
+        return Ok(vec![Message {
             guid_prefix,
             submessages: vec![
                 stamp,
@@ -278,28 +294,36 @@ pub fn messages(
                     payload: serialized.to_vec(),
                 },
             ],
-        }];
+        }]);
     }
+    let over = || protocol_error("a sample over what a DATA_FRAG's 32-bit sample size holds");
+    let sample_size = u32::try_from(serialized.len()).map_err(|_| over())?;
     let per_message = usize::from(FRAGMENT_SIZE) * usize::from(FRAGMENTS_PER_SUBMESSAGE);
     serialized
         .chunks(per_message)
         .enumerate()
-        .map(|(index, run)| Message {
-            guid_prefix,
-            submessages: vec![
-                stamp.clone(),
-                Submessage::DataFrag {
-                    writer_id,
-                    sequence,
-                    starting: u32::try_from(index * usize::from(FRAGMENTS_PER_SUBMESSAGE) + 1)
-                        .unwrap_or(u32::MAX),
-                    count: u16::try_from(run.len().div_ceil(usize::from(FRAGMENT_SIZE)))
-                        .unwrap_or(u16::MAX),
-                    size: FRAGMENT_SIZE,
-                    sample_size: u32::try_from(serialized.len()).unwrap_or(u32::MAX),
-                    payload: run.to_vec(),
-                },
-            ],
+        .map(|(index, run)| {
+            // Both fit, the sample's size held to 32 bits above: a run is at
+            // most FRAGMENTS_PER_SUBMESSAGE fragments.
+            let starting = u32::try_from(index * usize::from(FRAGMENTS_PER_SUBMESSAGE) + 1)
+                .map_err(|_| over())?;
+            let count = u16::try_from(run.len().div_ceil(usize::from(FRAGMENT_SIZE)))
+                .map_err(|_| over())?;
+            Ok(Message {
+                guid_prefix,
+                submessages: vec![
+                    stamp.clone(),
+                    Submessage::DataFrag {
+                        writer_id,
+                        sequence,
+                        starting,
+                        count,
+                        size: FRAGMENT_SIZE,
+                        sample_size,
+                        payload: run.to_vec(),
+                    },
+                ],
+            })
         })
         .collect()
 }
@@ -319,10 +343,10 @@ impl Reassembly {
     /// # Errors
     /// A sample size over `net::MAX_BODY`, allocated only under it, or a
     /// fragment past the sample's size.
-    pub fn take(&mut self, submessage: &Submessage) -> Result<Option<Vec<u8>>> {
+    pub fn take(&mut self, submessage: Submessage) -> Result<Option<Vec<u8>>> {
         match submessage {
             Submessage::InfoTimestamp { .. } => Ok(None),
-            Submessage::Data { payload, .. } => Ok(Some(payload.clone())),
+            Submessage::Data { payload, .. } => Ok(Some(payload)),
             Submessage::DataFrag {
                 sequence,
                 starting,
@@ -331,22 +355,24 @@ impl Reassembly {
                 payload,
                 ..
             } => {
-                if self.sequence != Some(*sequence) {
-                    let sample_size = usize::try_from(*sample_size).unwrap_or(usize::MAX);
+                if self.sequence != Some(sequence) {
+                    // A size no usize holds is over the ceiling too.
+                    let sample_size = usize::try_from(sample_size).unwrap_or(usize::MAX);
                     ceiling::within(sample_size, MAX_BODY, "Xmip reads in one sample")?;
                     *self = Self {
-                        sequence: Some(*sequence),
+                        sequence: Some(sequence),
                         bytes: vec![0; sample_size],
                         filled: 0,
                     };
                 }
-                let at =
-                    usize::try_from(starting.saturating_sub(1)).unwrap_or(0) * usize::from(*size);
-                let slot = self
-                    .bytes
-                    .get_mut(at..at + payload.len())
-                    .ok_or_else(|| protocol_error("a fragment past the sample's size"))?;
-                slot.copy_from_slice(payload);
+                let past = || protocol_error("a fragment past the sample's size");
+                let at = usize::try_from(starting.saturating_sub(1))
+                    .ok()
+                    .and_then(|fragment| fragment.checked_mul(usize::from(size)))
+                    .ok_or_else(past)?;
+                let end = at.checked_add(payload.len()).ok_or_else(past)?;
+                let slot = self.bytes.get_mut(at..end).ok_or_else(past)?;
+                slot.copy_from_slice(&payload);
                 self.filled += payload.len();
                 if self.filled >= self.bytes.len() {
                     self.sequence = None;
@@ -366,39 +392,39 @@ mod tests {
 
     #[test]
     fn a_small_sample_is_one_data_submessage_that_reads_back() {
-        let serialized = serialize(b"hello");
+        let serialized = serialize(b"hello").expect("serialized");
         assert_eq!(&serialized[..8], &[0, 1, 0, 0, 5, 0, 0, 0]);
         assert_eq!(serialized.len(), 16, "padded to four");
         assert_eq!(deserialize(&serialized).expect("deserialize"), b"hello");
-        let sent = messages(PREFIX, WRITER_WITH_KEY, 7, &serialized);
+        let sent = messages(PREFIX, WRITER_WITH_KEY, 7, &serialized).expect("messages");
         assert_eq!(sent.len(), 1);
-        let bytes = sent[0].encode();
+        let bytes = sent[0].encode().expect("encoded");
         assert_eq!(&bytes[..8], b"RTPS\x02\x03\x00\x00");
         assert_eq!(&bytes[20..24], &[INFO_TS, 0x01, 8, 0]);
         assert_eq!(&bytes[32..36], &[DATA, 0x05, 36, 0]);
         let read = Message::decode(&bytes).expect("decode");
         assert_eq!(read, sent[0]);
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.take(&read.submessages[0]).expect("stamp"), None);
-        let whole = reassembly.take(&read.submessages[1]).expect("data");
+        let [stamp, data] = <[Submessage; 2]>::try_from(read.submessages).expect("two");
+        assert_eq!(reassembly.take(stamp).expect("stamp"), None);
+        let whole = reassembly.take(data).expect("data");
         assert_eq!(whole, Some(serialized));
     }
 
     #[test]
     fn a_large_sample_is_fragments_that_come_back_together() {
-        let sample: Vec<u8> = (0..200_000u32)
-            .map(|n| u8::try_from(n % 251).unwrap_or(0))
-            .collect();
-        let serialized = serialize(&sample);
-        let sent = messages(PREFIX, WRITER_WITH_KEY, 8, &serialized);
+        let sample: Vec<u8> = (0..251u8).cycle().take(200_000).collect();
+        let serialized = serialize(&sample).expect("serialized");
+        let sent = messages(PREFIX, WRITER_WITH_KEY, 8, &serialized).expect("messages");
         assert_eq!(sent.len(), 4, "200 008 bytes in runs of 64 512");
-        assert!(sent.iter().all(|m| m.encode().len() <= udp::MAX_DATAGRAM));
+        let encoded = |message: &Message| message.encode().expect("encoded");
+        assert!(sent.iter().all(|m| encoded(m).len() <= udp::MAX_DATAGRAM));
         let mut reassembly = Reassembly::default();
         let mut whole = None;
         for message in &sent {
-            let read = Message::decode(&message.encode()).expect("decode");
+            let read = Message::decode(&encoded(message)).expect("decode");
             assert_eq!(read, *message);
-            for submessage in &read.submessages {
+            for submessage in read.submessages {
                 assert!(whole.is_none(), "not before the last");
                 whole = reassembly.take(submessage).expect("fragment");
             }
@@ -416,7 +442,9 @@ mod tests {
 
     #[test]
     fn what_is_not_a_message_is_refused_and_the_unknown_is_skipped() {
-        let bytes = messages(PREFIX, WRITER_WITH_KEY, 1, &serialize(b"x"))[0].encode();
+        let serialized = serialize(b"x").expect("serialized");
+        let sent = messages(PREFIX, WRITER_WITH_KEY, 1, &serialized).expect("messages");
+        let bytes = sent[0].encode().expect("encoded");
         assert!(Message::decode(&bytes[..19]).is_err(), "cut off");
         assert!(
             Message::decode(&bytes[..30]).is_err(),
@@ -449,7 +477,7 @@ mod tests {
             sample_size: 100,
             payload: vec![0; 10],
         };
-        assert!(Reassembly::default().take(&stray).is_err(), "past the size");
+        assert!(Reassembly::default().take(stray).is_err(), "past the size");
         let claimed = Submessage::DataFrag {
             writer_id: WRITER_WITH_KEY,
             sequence: 3,
@@ -460,7 +488,7 @@ mod tests {
             payload: vec![0; 10],
         };
         let refused = Reassembly::default()
-            .take(&claimed)
+            .take(claimed)
             .expect_err("four gigabytes");
         assert!(refused.message.contains("over the"), "{}", refused.message);
     }
