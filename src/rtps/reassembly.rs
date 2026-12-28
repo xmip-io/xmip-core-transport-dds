@@ -1,7 +1,9 @@
-//! The reader's reassembly: a sample put back together from its `DATA_FRAG`
-//! fragments by sequence number, or taken whole from a `DATA`.
+//! The reader's reassembly: samples put back together from their `DATA_FRAG`
+//! fragments, each by its writer and sequence number, or taken whole from a
+//! `DATA`.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU16;
 
@@ -11,15 +13,23 @@ use transport::error::{Result, fitting, protocol_error};
 
 use super::Submessage;
 
-/// One sample being put back together from its fragments.
+/// A writer as its samples name it: its GUID prefix and its own id.
+type Writer = ([u8; 12], [u8; 4]);
+
+/// The most samples under way at once, each another writer's.
+const MOST: usize = 64;
+
+/// The samples being put back together from their fragments.
 #[derive(Debug, Default)]
 pub struct Reassembly {
-    /// The sample under way, where one is.
-    sample: Option<Fragmented>,
+    /// Those under way, one for each writer, the one longest without a
+    /// fragment first.
+    under_way: VecDeque<Fragmented>,
 }
 
 /// A sample whose fragments are arriving.
 struct Fragmented {
+    writer: Writer,
     sequence: i64,
     /// The fragment size and the sample size every `DATA_FRAG` of it names.
     size: NonZeroU16,
@@ -36,6 +46,7 @@ impl fmt::Debug for Fragmented {
         // The bytes and the fragments' flags run to megabytes: their sizes say
         // enough.
         f.debug_struct("Fragmented")
+            .field("writer", &self.writer)
             .field("sequence", &self.sequence)
             .field("size", &self.size)
             .field("sample_size", &self.sample_size)
@@ -46,11 +57,11 @@ impl fmt::Debug for Fragmented {
 }
 
 impl Fragmented {
-    /// Sample `sequence`, of `sample_size` bytes in fragments of `size`.
+    /// Sample `sequence` of `writer`, of `sample_size` bytes in fragments of `size`.
     ///
     /// # Errors
     /// A sample size over `net::MAX_BODY`, allocated only under it.
-    fn new(sequence: i64, size: NonZeroU16, sample_size: u32) -> Result<Self> {
+    fn new(writer: Writer, sequence: i64, size: NonZeroU16, sample_size: u32) -> Result<Self> {
         let length: usize = fitting(
             sample_size,
             "a sample size over what this machine addresses",
@@ -58,6 +69,7 @@ impl Fragmented {
         ceiling::within(length, MAX_BODY, "Xmip reads in one sample")?;
         let fragments = length.div_ceil(usize::from(size.get()));
         Ok(Self {
+            writer,
             sequence,
             size,
             sample_size,
@@ -115,42 +127,80 @@ impl Fragmented {
 }
 
 impl Reassembly {
-    /// One submessage; the serialized sample when this completes it, a view
-    /// of the submessage's own bytes where it came whole. A timestamp
-    /// completes nothing.
+    /// One submessage of a message from `guid_prefix`; the serialized sample
+    /// when this completes it, a view of the submessage's own bytes where it
+    /// came whole. A timestamp completes nothing, and neither does a fragment
+    /// of a sample older than the one its writer has under way.
     ///
     /// # Errors
     /// A fragment numbered 0 or of size 0, a sample size over
     /// `net::MAX_BODY` (allocated only under it), sizes other than the
     /// sample's, or a run past the sample's size or shorter than its
     /// fragments.
-    pub fn take<'a>(&mut self, submessage: Submessage<'a>) -> Result<Option<Cow<'a, [u8]>>> {
+    pub fn take<'a>(
+        &mut self,
+        guid_prefix: [u8; 12],
+        submessage: Submessage<'a>,
+    ) -> Result<Option<Cow<'a, [u8]>>> {
         match submessage {
             Submessage::InfoTimestamp { .. } => Ok(None),
             Submessage::Data { payload, .. } => Ok(Some(Cow::Borrowed(payload))),
             Submessage::DataFrag {
+                writer_id,
                 sequence,
                 starting,
                 count,
                 size,
                 sample_size,
                 payload,
-                ..
             } => {
                 let first = starting.checked_sub(1).ok_or_else(|| {
                     protocol_error("a fragment numbered 0, where RTPS numbers them from 1")
                 })?;
                 let size =
                     NonZeroU16::new(size).ok_or_else(|| protocol_error("a fragment size of 0"))?;
-                let sample = match &mut self.sample {
-                    Some(sample) if sample.sequence == sequence => sample,
-                    other => other.insert(Fragmented::new(sequence, size, sample_size)?),
-                };
-                if !sample.place(first, count, size, sample_size, payload)? {
+                let writer = (guid_prefix, writer_id);
+                let at = self.under_way.iter().position(|one| one.writer == writer);
+                let under_way = at.and_then(|at| self.under_way.get(at));
+                if under_way.is_some_and(|one| one.sequence > sequence) {
                     return Ok(None);
                 }
-                Ok(self.sample.take().map(|whole| Cow::Owned(whole.bytes)))
+                let mut sample = if under_way.is_some_and(|one| one.sequence == sequence) {
+                    at.and_then(|at| self.under_way.remove(at))
+                } else {
+                    None
+                }
+                .map_or_else(|| Fragmented::new(writer, sequence, size, sample_size), Ok)?;
+                let placed = sample.place(first, count, size, sample_size, payload);
+                if matches!(placed, Ok(true)) {
+                    return Ok(Some(Cow::Owned(sample.bytes)));
+                }
+                self.keep(sample);
+                placed.map(|_| None)
             }
         }
+    }
+
+    /// `sample` under way, in the place of what its writer had: a best-effort
+    /// writer repairs nothing, so an older sample's fragments are lost. Where
+    /// all together would be over what Xmip reads in one body, or more than
+    /// [`MOST`], those longest without a fragment are let go.
+    fn keep(&mut self, sample: Fragmented) {
+        self.under_way.retain(|one| one.writer != sample.writer);
+        self.under_way.push_back(sample);
+        let mut held: usize = self.under_way.iter().map(|one| one.bytes.len()).sum();
+        while held > MAX_BODY || self.under_way.len() > MOST {
+            let Some(oldest) = self.under_way.pop_front() else {
+                return;
+            };
+            held = held.saturating_sub(oldest.bytes.len());
+        }
+    }
+
+    /// Let go of every sample under way; whether there was one.
+    pub fn let_go(&mut self) -> bool {
+        let some = !self.under_way.is_empty();
+        self.under_way.clear();
+        some
     }
 }

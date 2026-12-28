@@ -406,8 +406,8 @@ mod tests {
         assert_eq!(read, sent[0]);
         let mut reassembly = Reassembly::default();
         let [stamp, data] = <[Submessage<'_>; 2]>::try_from(read.submessages).expect("two");
-        assert_eq!(reassembly.take(stamp).expect("stamp"), None);
-        let whole = reassembly.take(data).expect("data");
+        assert_eq!(reassembly.take(PREFIX, stamp).expect("stamp"), None);
+        let whole = reassembly.take(PREFIX, data).expect("data");
         assert_matches!(whole, Some(Cow::Borrowed(_)), "a DATA is read in place");
         assert_eq!(whole.as_deref(), Some(serialized.as_slice()));
     }
@@ -436,7 +436,7 @@ mod tests {
             for submessage in read.submessages {
                 assert_matches!(whole, None, "not before the last");
                 whole = reassembly
-                    .take(submessage)
+                    .take(PREFIX, submessage)
                     .expect("fragment")
                     .map(Cow::into_owned);
             }
@@ -469,29 +469,43 @@ mod tests {
     #[test]
     fn a_sample_is_whole_only_when_each_fragment_arrived() {
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.take(fragment(1, b"abcd")).expect("first"), None);
+        assert_eq!(
+            reassembly
+                .take(PREFIX, fragment(1, b"abcd"))
+                .expect("first"),
+            None
+        );
         for _ in 0..2 {
             assert_eq!(
-                reassembly.take(fragment(1, b"abcd")).expect("again"),
+                reassembly
+                    .take(PREFIX, fragment(1, b"abcd"))
+                    .expect("again"),
                 None,
                 "a fragment that arrives again is no new one"
             );
         }
         assert_eq!(
             reassembly
-                .take(fragment(3, b"ij\0\0"))
+                .take(PREFIX, fragment(3, b"ij\0\0"))
                 .expect("the last, padded"),
             None
         );
-        let whole = reassembly.take(fragment(2, b"efgh")).expect("the middle");
+        let whole = reassembly
+            .take(PREFIX, fragment(2, b"efgh"))
+            .expect("the middle");
         assert_eq!(whole.as_deref(), Some(&b"abcdefghij"[..]));
 
         let zero = Reassembly::default()
-            .take(fragment(0, b"abcd"))
+            .take(PREFIX, fragment(0, b"abcd"))
             .expect_err("fragment 0");
         assert!(zero.message.contains("numbered 0"), "{}", zero.message);
         let mut reassembly = Reassembly::default();
-        assert_eq!(reassembly.take(fragment(1, b"abcd")).expect("first"), None);
+        assert_eq!(
+            reassembly
+                .take(PREFIX, fragment(1, b"abcd"))
+                .expect("first"),
+            None
+        );
         let resized = Submessage::DataFrag {
             writer_id: WRITER_WITH_KEY,
             sequence: 4,
@@ -501,14 +515,18 @@ mod tests {
             sample_size: 10,
             payload: b"fghij",
         };
-        assert_matches!(reassembly.take(resized), Err(_), "another fragment size");
         assert_matches!(
-            reassembly.take(fragment(2, b"ef")),
+            reassembly.take(PREFIX, resized),
+            Err(_),
+            "another fragment size"
+        );
+        assert_matches!(
+            reassembly.take(PREFIX, fragment(2, b"ef")),
             Err(_),
             "shorter than its fragment"
         );
         assert_matches!(
-            reassembly.take(fragment(4, b"klmn")),
+            reassembly.take(PREFIX, fragment(4, b"klmn")),
             Err(_),
             "past the end"
         );
@@ -521,7 +539,28 @@ mod tests {
             sample_size: 10,
             payload: b"abcd",
         };
-        assert_matches!(reassembly.take(unsized_fragment), Err(_), "size 0");
+        assert_matches!(reassembly.take(PREFIX, unsized_fragment), Err(_), "size 0");
+    }
+
+    #[test]
+    fn two_writers_samples_of_one_number_never_merge() {
+        const OTHER: [u8; 12] = [9; 12];
+        let mut reassembly = Reassembly::default();
+        let mut take = |prefix, starting, payload| {
+            let taken = reassembly.take(prefix, fragment(starting, payload));
+            taken.expect("a fragment").map(Cow::into_owned)
+        };
+        assert_eq!(take(PREFIX, 1, b"abcd"), None);
+        assert_eq!(take(OTHER, 1, b"ABCD"), None);
+        assert_eq!(take(OTHER, 2, b"EFGH"), None);
+        assert_eq!(take(PREFIX, 3, b"ij\0\0"), None);
+        assert_eq!(take(PREFIX, 2, b"efgh"), Some(b"abcdefghij".to_vec()));
+        assert_eq!(take(OTHER, 3, b"IJ\0\0"), Some(b"ABCDEFGHIJ".to_vec()));
+        for writer in 0..=u8::MAX {
+            assert_eq!(take([writer; 12], 1, b"abcd"), None);
+        }
+        assert!(reassembly.let_go(), "some under way");
+        assert!(!reassembly.let_go(), "and none after");
     }
 
     #[test]
@@ -560,7 +599,11 @@ mod tests {
             sample_size: 100,
             payload: &[0; 10],
         };
-        assert_matches!(Reassembly::default().take(stray), Err(_), "past the size");
+        assert_matches!(
+            Reassembly::default().take(PREFIX, stray),
+            Err(_),
+            "past the size"
+        );
         let claimed = Submessage::DataFrag {
             writer_id: WRITER_WITH_KEY,
             sequence: 3,
@@ -571,7 +614,7 @@ mod tests {
             payload: &[0; 10],
         };
         let refused = Reassembly::default()
-            .take(claimed)
+            .take(PREFIX, claimed)
             .expect_err("four gigabytes");
         assert!(refused.message.contains("over the"), "{}", refused.message);
     }

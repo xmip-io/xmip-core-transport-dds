@@ -48,7 +48,7 @@ pub mod rtps;
 use std::net::UdpSocket;
 #[cfg(feature = "default")]
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
 #[cfg(feature = "default")]
@@ -73,7 +73,10 @@ use transport::{Acknowledgement, Arrived, Configured, Directions, Taken, Transpo
 #[cfg(feature = "default")]
 use transport::{ArrivalIdentity, kept::Kept, sender::Sender, socket};
 #[cfg(feature = "default")]
-use xcore::settings::{Read, Settings};
+use xcore::{
+    lock::Locked,
+    settings::{Read, Settings},
+};
 
 /// Why a DDS sample cannot be acknowledged after the receive cycle.
 #[cfg(feature = "default")]
@@ -98,6 +101,8 @@ pub struct DdsTransport {
     sender: Sender,
     /// The reader's socket its open binds, and every receive reads.
     receiving: Kept<UdpSocket>,
+    /// The samples whose fragments are arriving on it, kept between receives.
+    arriving: Arc<Mutex<Reassembly>>,
 }
 
 #[cfg(feature = "default")]
@@ -124,6 +129,7 @@ impl DdsTransport {
             buffer: BUFFER as usize,
             sender: Sender::new(),
             receiving: Kept::new(),
+            arriving: Arc::default(),
         }
     }
 
@@ -170,28 +176,26 @@ impl DdsTransport {
     }
 
     /// Take one sample on an already-bound socket, whole, or `None` when
-    /// nothing arrived in time. Acceptance is at-most-once
+    /// nothing arrived in time, each writer's fragments kept in `arriving`
+    /// until its sample is whole. Acceptance is at-most-once
     /// ([`AT_MOST_ONCE`]).
     ///
     /// # Errors
     /// Where a datagram could not be read, a message does not read, or the
     /// fragments stopped coming.
-    pub fn read_one(socket: &UdpSocket) -> Result<Option<Arrived>> {
+    pub fn read_one(socket: &UdpSocket, arriving: &mut Reassembly) -> Result<Option<Arrived>> {
         // One buffer for every datagram of the sample, on the heap: 64 KiB
         // is over what a stack array is let take.
         let mut buffer = vec![0u8; udp::MAX_DATAGRAM];
-        let mut reassembly = Reassembly::default();
-        let mut first = true;
         loop {
             // A window gone quiet part way through a sample is a fragment
             // lost, never one late: the writer sends them back to back and
             // repairs nothing, and the socket holds them all (`bind`).
             let (datagram, peer) = match socket::receive_datagram(socket, &mut buffer) {
                 Ok(received) => received,
-                Err(error) if error.retryable && first => return Ok(None),
+                Err(error) if error.retryable && !arriving.let_go() => return Ok(None),
                 Err(error) => return Err(error.at("the fragments stopped coming")),
             };
-            first = false;
             let message = Message::decode(datagram)?;
             for submessage in message.submessages {
                 // A timestamp completes nothing.
@@ -208,7 +212,7 @@ impl DdsTransport {
                     } => (writer_id, sequence),
                     Submessage::InfoTimestamp { .. } => continue,
                 };
-                if let Some(serialized) = reassembly.take(submessage)? {
+                if let Some(serialized) = arriving.take(message.guid_prefix, submessage)? {
                     let origin = format!(
                         "dds://{peer}/{}{}?sn={sequence}",
                         hex::encode(&message.guid_prefix),
@@ -256,11 +260,18 @@ impl Transport for DdsTransport {
     /// the writer is best-effort ([`AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
         let socket = self.receiving.listener()?;
-        Ok(Self::read_one(socket)?.into_iter().collect())
+        let taken = Self::read_one(socket, &mut self.arriving.locked())?;
+        Ok(taken.into_iter().collect())
     }
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one RTPS DATA submessage carries the whole sample")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "a sample is put together from its fragments before it is handed over",
+        )
     }
 
     /// `target` may name the reader's locator, `dds://host:7411`, overriding
@@ -316,7 +327,7 @@ impl DdsTransport {
 impl Reading for DdsTransport {
     /// A reader bound at its locator, waiting for its one sample.
     fn take_one(self, socket: &UdpSocket) -> Result<Taken> {
-        Self::read_one(socket)?
+        Self::read_one(socket, &mut Reassembly::default())?
             .ok_or_else(|| protocol_error("no sample arrived"))?
             .taken()
     }
@@ -446,12 +457,12 @@ mod tests {
                 .send(&target, b"one")
                 .and_then(|()| writer.send(&target, b"two"))
         });
-        let first = DdsTransport::read_one(&socket)
+        let first = DdsTransport::read_one(&socket, &mut Reassembly::default())
             .expect("reading")
             .expect("one");
         assert!(!first.defers(), "a best-effort sample is at-most-once");
         let first = first.taken().expect("taken");
-        let second = DdsTransport::read_one(&socket)
+        let second = DdsTransport::read_one(&socket, &mut Reassembly::default())
             .expect("reading")
             .expect("two");
         let second = second.taken().expect("taken");
@@ -480,6 +491,9 @@ mod tests {
         UdpTransport::new("127.0.0.1:0")
             .send(&locator, b"not rtps at all")
             .expect("sending");
-        assert_matches!(DdsTransport::read_one(&socket), Err(_));
+        assert_matches!(
+            DdsTransport::read_one(&socket, &mut Reassembly::default()),
+            Err(_)
+        );
     }
 }
